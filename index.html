@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JARVIS</title>
+<style>
+body{margin:0;background:radial-gradient(#06202a,#000);color:#7fe9ff;font-family:system-ui,sans-serif;height:100vh;height:100dvh;display:flex;flex-direction:column;align-items:center;overflow:hidden}
+#orb{width:180px;height:180px;flex:none;border-radius:50%;margin-top:20px;background:radial-gradient(circle,#00e5ff22,#000 70%);border:2px solid #00e5ff88;box-shadow:0 0 60px #00e5ff55,inset 0 0 40px #00e5ff44;transition:box-shadow .3s,border-color .3s}
+#orb.speaking{animation:pulse .6s infinite alternate}
+#orb.listening{border-color:#ff3b6b;box-shadow:0 0 90px #ff3b6b88,inset 0 0 40px #ff3b6b55}
+@keyframes pulse{to{transform:scale(1.07)}}
+#status{font-size:13px;opacity:.7;min-height:18px;margin:6px;text-align:center}
+#log{flex:1;min-height:0;width:min(640px,94vw);overflow-y:auto;margin:10px 0;font-size:16px;line-height:1.5}
+.me{color:#fff;text-align:right;margin:6px 0}
+.bot{color:#7fe9ff;margin:6px 0}
+#keybar{width:min(640px,94vw);margin-bottom:8px}
+#keybar input{width:100%;box-sizing:border-box;font-size:13px;padding:8px;background:#001a22;border:1px solid #00e5ff44;color:#cfffff;border-radius:8px}
+#bar{display:flex;gap:8px;width:min(640px,94vw);margin-bottom:16px}
+input{flex:1;min-width:0;padding:12px;background:#001a22;border:1px solid #00e5ff66;color:#cfffff;border-radius:10px;font-size:16px}
+button{padding:12px 16px;background:#003a48;color:#7fe9ff;border:1px solid #00e5ff;border-radius:10px;font-size:16px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="orb"></div>
+<div id="status"></div>
+<div id="log"></div>
+<div id="keybar"><input id="apikey" type="password" placeholder="Anthropic API түлхүүр (таны төхөөрөмжид хадгалагдана)"></div>
+<div id="bar">
+  <button id="mic" title="Дуугаар асуух (дарж эхлүүлнэ, дахин дарж зогсооно)">🎤</button>
+  <input id="txt" placeholder="Бичих...">
+  <button id="send">Илгээх</button>
+</div>
+
+<script type="module">
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+env.allowLocalModels = false;
+
+const orb = document.getElementById('orb');
+const log = document.getElementById('log');
+const txt = document.getElementById('txt');
+const micBtn = document.getElementById('mic');
+const statusEl = document.getElementById('status');
+const keyEl = document.getElementById('apikey');
+
+keyEl.value = localStorage.getItem('jarvis_key') || '';
+keyEl.onchange = () => localStorage.setItem('jarvis_key', keyEl.value.trim());
+
+const RULES = 'Чи JARVIS хэмээх туслах. Үргэлж монгол хэлээр, товч, эелдэг хариулна. Дуудахад тохиромжтой богино өгүүлбэр ашигла.';
+const history = [];
+
+function setStatus(t) { statusEl.textContent = t; }
+
+function add(who, text) {
+  const d = document.createElement('div');
+  d.className = who === 'me' ? 'me' : 'bot';
+  d.textContent = text;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+// Монгол эмэгтэй дуу хайх (төхөөрөмж дээр суусан дууг ашиглана)
+let voice = null;
+function pickVoice() {
+  const vs = speechSynthesis.getVoices();
+  voice = vs.find(v => /^mn/i.test(v.lang) && /female|эмэг|woman|girl/i.test(v.name))
+       || vs.find(v => /^mn/i.test(v.lang))
+       || null;
+}
+speechSynthesis.onvoiceschanged = pickVoice;
+pickVoice();
+
+function speak(t) {
+  if (!voice) return;
+  const u = new SpeechSynthesisUtterance(t);
+  u.voice = voice;
+  u.lang = 'mn-MN';
+  u.pitch = 1.1;
+  u.onstart = () => orb.classList.add('speaking');
+  u.onend = () => orb.classList.remove('speaking');
+  speechSynthesis.speak(u);
+}
+
+function local(q) {
+  const s = q.toLowerCase();
+  const now = new Date();
+  if (/цаг/.test(s)) return `Одоо ${now.getHours()} цаг ${String(now.getMinutes()).padStart(2, '0')} минут боллоо.`;
+  if (/огноо|өнөөдөр/.test(s)) return `Өнөөдөр ${now.getFullYear()} оны ${now.getMonth() + 1} сарын ${now.getDate()}.`;
+  if (/сайн уу|сайн байна/.test(s)) return 'Сайн байна уу! Юугаар туслах вэ?';
+  return null;
+}
+
+async function ask(q) {
+  const loc = local(q);
+  if (loc) { add('bot', loc); speak(loc); return; }
+
+  const key = keyEl.value.trim();
+  if (!key) {
+    const m = 'API түлхүүр оруулаагүй тул зөвхөн цаг, огноо хэлж чадна. Дээрх талбарт түлхүүрээ оруулна уу.';
+    add('bot', m); speak(m); return;
+  }
+
+  history.push({ role: 'user', content: q });
+  const el = add('bot', 'Бодож байна...');
+  try {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify({
+        model: 'claude-haiku-5-5',
+        max_tokens: 600,
+        system: RULES,
+        messages: history
+      })
+    });
+    const j = await r.json();
+    if (!j.content) throw new Error(j.error ? j.error.message : 'unknown');
+    const a = j.content.map(c => c.text).join('');
+    history.push({ role: 'assistant', content: a });
+    el.textContent = a;
+    speak(a);
+  } catch (e) {
+    el.textContent = 'Алдаа гарлаа: ' + e.message;
+  }
+}
+
+function send() {
+  const q = txt.value.trim();
+  if (!q) return;
+  txt.value = '';
+  add('me', q);
+  ask(q);
+}
+document.getElementById('send').onclick = send;
+txt.onkeydown = e => { if (e.key === 'Enter') send(); };
+
+// ---- Дуу таних: Whisper, хөтөч дотроо ажиллана ----
+let asr = null;
+async function loadAsr() {
+  if (!asr) {
+    setStatus('Дуу таних загвар татаж байна (анхны удаа, хэдэн минут)...');
+    asr = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
+    setStatus('');
+  }
+  return asr;
+}
+
+async function transcribe(blob) {
+  try {
+    const buf = await blob.arrayBuffer();
+    const actx = new AudioContext({ sampleRate: 16000 });
+    const audio = await actx.decodeAudioData(buf);
+    const pcm = audio.getChannelData(0);
+    actx.close();
+
+    const model = await loadAsr();
+    setStatus('Таньж байна...');
+    const out = await model(pcm, { language: 'mongolian', task: 'transcribe' });
+    setStatus('');
+    const t = (out.text || '').trim();
+    if (t) { txt.value = t; send(); }
+    else add('bot', 'Юу ч сонсогдсонгүй. Дахин оролдоно уу.');
+  } catch (e) {
+    setStatus('');
+    add('bot', 'Дуу таних алдаа: ' + e.message);
+  }
+}
+
+let stream = null, recorder = null, chunks = [];
+micBtn.onclick = async () => {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    add('bot', 'Микрофоны зөвшөөрөл авах боломжгүй байна. Хөтчийн тохиргоог шалгана уу.');
+    return;
+  }
+  chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    orb.classList.remove('listening');
+    micBtn.textContent = '🎤';
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    await transcribe(blob);
+  };
+  recorder.start();
+  orb.classList.add('listening');
+  micBtn.textContent = '⏹';
+  setStatus('Сонсож байна... дахин дарж зогсооно');
+};
+
+// Анхны мэндчилгээ
+add('bot', 'Сайн байна уу. Би JARVIS. Юугаар туслах вэ?');
+</script>
+</body>
+</html>
