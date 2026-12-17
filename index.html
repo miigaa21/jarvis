@@ -145,7 +145,7 @@ let asr = null;
 async function loadAsr() {
   if (!asr) {
     setStatus('Дуу таних загвар татаж байна (анхны удаа, хэдэн минут)...');
-    asr = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
+    asr = await pipeline('automatic-speech-recognition', 'Xenova/whisper-small');
     setStatus('');
   }
   return asr;
